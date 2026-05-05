@@ -1,5 +1,5 @@
 import {Server} from "http";
-import {Request, Express} from "express";
+import type {Request, Express} from "express";
 import {Socket, Server as SocketServer} from "socket.io";
 import {RoutingControllersOptions} from "routing-controllers";
 import {SocketControllers, SocketControllersOptions} from "socket-controllers";
