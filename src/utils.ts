@@ -646,7 +646,7 @@ export function copy<T>(obj: T): T {
 }
 
 export function assign<T>(target: T, source: any, predicate?: FilterPredicate): T {
-    return copyRecursive(target, source, predicate, new Map());
+    return copyRecursive(target, source, predicate || defaultPredicate, new Map());
 }
 
 export function md5(data: any): string {

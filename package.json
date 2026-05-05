@@ -1,6 +1,6 @@
 {
     "name": "@stemy/backend",
-    "version": "6.1.1",
+    "version": "6.1.2",
     "license": "MIT",
     "repository": "git@github.com:stemyke/node-backend.git",
     "scripts": {
