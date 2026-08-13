@@ -42,6 +42,35 @@ export class JobManager {
     protected workerPush: Promise<Socket>;
     protected workerPull: Promise<Socket>;
 
+    protected readonly zmqStats = {
+        apiPush: {
+            sent: 0,
+            received: 0,
+            lastSentAt: 0,
+            lastReceivedAt: 0
+        },
+        apiPull: {
+            sent: 0,
+            received: 0,
+            lastSentAt: 0,
+            lastReceivedAt: 0
+        },
+        workerPush: {
+            sent: 0,
+            received: 0,
+            lastSentAt: 0,
+            lastReceivedAt: 0
+        },
+        workerPull: {
+            sent: 0,
+            received: 0,
+            lastSentAt: 0,
+            lastReceivedAt: 0
+        }
+    };
+
+    protected zmqDiagnosticsTimer: NodeJS.Timeout;
+
     readonly maxTimeout: number;
 
     constructor(readonly config: Configuration,
@@ -57,7 +86,17 @@ export class JobManager {
                     sendMessage: (message: string, params?: SocketParams) => {
                         params.uniqueId = uniqueId;
                         this.workerPush.then(sock => {
-                            sock.send([message, JSON.stringify(params)]);
+                            try {
+                                sock.send([message, JSON.stringify(params)]);
+
+                                this.zmqStats.workerPush.sent++;
+                                this.zmqStats.workerPush.lastSentAt = Date.now();
+                            } catch (e) {
+                                this.logger.log(
+                                    "job-manager",
+                                    `ZMQ workerPush send failed: ${e.message}`
+                                );
+                            }
                         });
                     }
                 };
@@ -68,6 +107,8 @@ export class JobManager {
         }, {});
         this.messages = new Subject<ISocketMessage>();
         this.maxTimeout = this.config.resolve("jobTimeout");
+
+        this.startZmqDiagnostics();
     }
 
     on(message: string, cb: (params: SocketParams) => any): Subscription {
@@ -132,6 +173,10 @@ export class JobManager {
             const sock = socket("pull");
             sock.connect(pullHost);
             sock.on("message", async (name: Buffer, args: Buffer, uniqId: Buffer) => {
+
+                this.zmqStats.workerPull.received++;
+                this.zmqStats.workerPull.lastReceivedAt = Date.now();
+
                 try {
                     const jobName = name.toString("utf8");
                     const jobParams = JSON.parse(args.toString("utf8")) as JobParams;
@@ -193,11 +238,16 @@ export class JobManager {
                 resolve(sock);
             });
         });
-        this.apiPull = this.apiPush || new Promise(resolve => {
+
+        this.apiPull = this.apiPull || new Promise(resolve => {
             const backPort = this.config.resolve("zmqBackPort");
             const sock = socket("pull");
             sock.bind(`tcp://0.0.0.0:${backPort}`, () => {
                 sock.on("message", (name: Buffer, args?: Buffer) => {
+
+                    this.zmqStats.apiPull.received++;
+                    this.zmqStats.apiPull.lastReceivedAt = Date.now();
+
                     const message = name.toString("utf8");
                     const params = JSON.parse(args?.toString("utf8") || "{}") as JobParams;
                     const paramTypes = Object.keys(params).reduce((res, key) => {
@@ -227,7 +277,47 @@ export class JobManager {
     protected async sendToWorkers(jobName: string, params: JobParams) {
         const uniqueId = new ObjectId().toHexString();
         const sock = await this.apiPush;
-        sock.send([jobName, JSON.stringify(params), uniqueId]);
+
+        try {
+            sock.send([jobName, JSON.stringify(params), uniqueId]);
+
+            this.zmqStats.apiPush.sent++;
+            this.zmqStats.apiPush.lastSentAt = Date.now();
+        } catch (e) {
+            this.logger.log(
+                "job-manager",
+                `ZMQ API PUSH send failed: ${e.message}`
+            );
+            throw e;
+        }
+
         return uniqueId;
+    }
+
+    protected startZmqDiagnostics(): void {
+        this.zmqDiagnosticsTimer = setInterval(() => {
+            const now = Date.now();
+
+            const age = (timestamp: number): string => {
+                if (!timestamp) {
+                    return "never";
+                }
+
+                return `${Math.round((now - timestamp) / 1000)}s ago`;
+            };
+
+            this.logger.log(
+                "job-manager",
+                [
+                    "ZMQ diagnostics:",
+                    `apiPush(sent=${this.zmqStats.apiPush.sent}, lastSent=${age(this.zmqStats.apiPush.lastSentAt)})`,
+                    `apiPull(received=${this.zmqStats.apiPull.received}, lastReceived=${age(this.zmqStats.apiPull.lastReceivedAt)})`,
+                    `workerPush(sent=${this.zmqStats.workerPush.sent}, lastSent=${age(this.zmqStats.workerPush.lastSentAt)})`,
+                    `workerPull(received=${this.zmqStats.workerPull.received}, lastReceived=${age(this.zmqStats.workerPull.lastReceivedAt)})`
+                ].join(" | ")
+            );
+        }, 30_000);
+
+        this.zmqDiagnosticsTimer.unref?.();
     }
 }
