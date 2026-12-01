@@ -30,6 +30,8 @@ import {
 import {Configuration} from "./configuration";
 import {Logger} from "./logger";
 
+type ZmqSocketName = "apiPush" | "apiPull" | "workerPush" | "workerPull";
+
 @singleton()
 export class JobManager {
 
@@ -44,6 +46,9 @@ export class JobManager {
 
     protected readonly zmqStats = {
         apiPush: {
+            queued: 0,
+            pending: 0,
+            failed: 0,
             sent: 0,
             received: 0,
             lastSentAt: 0,
@@ -56,6 +61,9 @@ export class JobManager {
             lastReceivedAt: 0
         },
         workerPush: {
+            queued: 0,
+            pending: 0,
+            failed: 0,
             sent: 0,
             received: 0,
             lastSentAt: 0,
@@ -84,19 +92,13 @@ export class JobManager {
                 const job = this.resolveJobInstance(jobType, jobParams, uniqueId);
                 const messageBridge: IMessageBridge = {
                     sendMessage: (message: string, params?: SocketParams) => {
-                        params.uniqueId = uniqueId;
-                        this.workerPush.then(sock => {
-                            try {
-                                sock.send([message, JSON.stringify(params)]);
-
-                                this.zmqStats.workerPush.sent++;
-                                this.zmqStats.workerPush.lastSentAt = Date.now();
-                            } catch (e) {
-                                this.logger.log(
-                                    "job-manager",
-                                    `ZMQ workerPush send failed: ${e.message}`
-                                );
-                            }
+                        Promise.resolve().then(() => {
+                            return this.sendSocketMessage("workerPush", [
+                                message,
+                                JSON.stringify({...params, uniqueId})
+                            ]);
+                        }).catch(e => {
+                            this.logger.log("job-manager", `ZMQ workerPush send failed: ${e.message}`);
                         });
                     }
                 };
@@ -163,15 +165,8 @@ export class JobManager {
         const host = this.config.resolve("zmqRemoteHost");
         const pushHost = `${host}:${this.config.resolve("zmqBackPort")}`;
         const pullHost = `${host}:${this.config.resolve("zmqPort")}`;
-        this.workerPush = this.workerPush || new Promise(resolve => {
-            const sock = socket("push");
-            sock.connect(pushHost);
-            this.logger.log("job-manager", `Worker producer connected to: ${pushHost}`);
-            resolve(sock);
-        });
-        this.workerPull = this.workerPull || new Promise(resolve => {
-            const sock = socket("pull");
-            sock.connect(pullHost);
+        this.workerPush = this.workerPush || this.connectSocket("workerPush", "push", pushHost);
+        this.workerPull = this.workerPull || this.connectSocket("workerPull", "pull", pullHost).then(sock => {
             sock.on("message", async (name: Buffer, args: Buffer, uniqId: Buffer) => {
 
                 this.zmqStats.workerPull.received++;
@@ -196,14 +191,15 @@ export class JobManager {
                     this.logger.log("job-manager", `Failed to start job: ${e.message}`);
                 }
             });
-            this.logger.log("job-manager", `Worker consumer connected to: ${pullHost}`);
-            resolve(sock);
+            return sock;
         });
 
-        await Promise.allSettled([
-            this.workerPush,
-            this.workerPull,
-        ]);
+        try {
+            await Promise.all([this.workerPush, this.workerPull]);
+        } catch (e) {
+            this.logger.log("job-manager", `ZMQ worker initialization failed: ${e.message}`);
+            throw e;
+        }
     }
 
     tryResolve(jobType: Type<IJob>, params: JobParams): string {
@@ -230,38 +226,109 @@ export class JobManager {
     }
 
     protected tryResolveAndInit(jobType: Type<IJob>, params: JobParams) {
-        this.apiPush = this.apiPush || new Promise(resolve => {
-            const port = this.config.resolve("zmqPort");
-            const sock = socket("push");
-            sock.bind(`tcp://0.0.0.0:${port}`, () => {
-                this.logger.log("job-manager", `API producer bound to port: ${port}`);
+        const jobName = this.tryResolve(jobType, params);
+        this.apiPush = this.apiPush || this.bindSocket(
+            "apiPush", "push", `tcp://0.0.0.0:${this.config.resolve("zmqPort")}`
+        );
+
+        this.apiPull = this.apiPull || this.bindSocket(
+            "apiPull", "pull", `tcp://0.0.0.0:${this.config.resolve("zmqBackPort")}`
+        ).then(sock => {
+            sock.on("message", (name: Buffer, args?: Buffer) => {
+
+                this.zmqStats.apiPull.received++;
+                this.zmqStats.apiPull.lastReceivedAt = Date.now();
+
+                const message = name.toString("utf8");
+                const params = JSON.parse(args?.toString("utf8") || "{}") as JobParams;
+                const paramTypes = Object.keys(params).reduce((res, key) => {
+                    res[key] = getType(params[key]);
+                    return res;
+                }, {});
+                this.logger.log("job-manager", `Received a message from worker: "${colorize(message, ConsoleColor.FgCyan)}" with args: ${jsonHighlight(paramTypes)}\n\n`);
+                this.messages.next({message, params});
+            });
+            return sock;
+        });
+        return jobName;
+    }
+
+    protected createSocket(name: ZmqSocketName, type: "push" | "pull"): Socket {
+        const sock = socket(type);
+        sock.setsockopt("heartbeat_ivl", 5_000);
+        sock.setsockopt("heartbeat_timeout", 15_000);
+        sock.setsockopt("heartbeat_ttl", 15_000);
+        sock.on("error", (error: Error) => {
+            this.logger.log("job-manager", `ZMQ ${name} error: ${error.message}`);
+        });
+        [
+            "connect", "connect_delay", "connect_retry", "listen", "bind_error",
+            "accept", "accept_error", "close", "close_error", "disconnect"
+        ].forEach(event => {
+            sock.on(event, (value: number, address: string, error?: Error) => {
+                this.logger.log(
+                    "job-manager",
+                    `ZMQ ${name} ${event}: ${address}` +
+                    (value === undefined ? "" : ` (value=${value})`) +
+                    (error ? `: ${error.message}` : "")
+                );
+            });
+        });
+        sock.monitor();
+        return sock;
+    }
+
+    protected bindSocket(name: ZmqSocketName, type: "push" | "pull", address: string): Promise<Socket> {
+        return new Promise((resolve, reject) => {
+            const sock = this.createSocket(name, type);
+            sock.bind(address, (error?: Error) => {
+                if (error) {
+                    this.logger.log("job-manager", `ZMQ ${name} bind failed at ${address}: ${error.message}`);
+                    sock.close();
+                    reject(error);
+                    return;
+                }
+                this.logger.log("job-manager", `ZMQ ${name} bound to: ${address}`);
                 resolve(sock);
             });
         });
+    }
 
-        this.apiPull = this.apiPull || new Promise(resolve => {
-            const backPort = this.config.resolve("zmqBackPort");
-            const sock = socket("pull");
-            sock.bind(`tcp://0.0.0.0:${backPort}`, () => {
-                sock.on("message", (name: Buffer, args?: Buffer) => {
+    protected async connectSocket(name: ZmqSocketName, type: "push" | "pull", address: string): Promise<Socket> {
+        const sock = this.createSocket(name, type);
+        try {
+            sock.connect(address);
+            this.logger.log("job-manager", `ZMQ ${name} connecting to: ${address}`);
+            return sock;
+        } catch (e) {
+            sock.close();
+            throw e;
+        }
+    }
 
-                    this.zmqStats.apiPull.received++;
-                    this.zmqStats.apiPull.lastReceivedAt = Date.now();
-
-                    const message = name.toString("utf8");
-                    const params = JSON.parse(args?.toString("utf8") || "{}") as JobParams;
-                    const paramTypes = Object.keys(params).reduce((res, key) => {
-                        res[key] = getType(params[key]);
-                        return res;
-                    }, {});
-                    this.logger.log("job-manager", `Received a message from worker: "${colorize(message, ConsoleColor.FgCyan)}" with args: ${jsonHighlight(paramTypes)}\n\n`);
-                    this.messages.next({message, params});
+    protected async sendSocketMessage(name: "apiPush" | "workerPush", frames: string[]): Promise<void> {
+        const stats = this.zmqStats[name];
+        stats.queued++;
+        stats.pending++;
+        try {
+            const sock = await this[name];
+            await new Promise<void>((resolve, reject) => {
+                sock.send(frames, 0, (error?: Error) => {
+                    if (error) {
+                        reject(error);
+                        return;
+                    }
+                    resolve();
                 });
-                this.logger.log("job-manager", `API consumer bound to port: ${backPort}`);
-                resolve(sock);
             });
-        });
-        return this.tryResolve(jobType, params);
+            stats.sent++;
+            stats.lastSentAt = Date.now();
+        } catch (e) {
+            stats.failed++;
+            throw e;
+        } finally {
+            stats.pending--;
+        }
     }
 
     protected resolveJobInstance(jobType: Type<IJob>, params: JobParams, uniqueId: string = "") {
@@ -276,13 +343,10 @@ export class JobManager {
 
     protected async sendToWorkers(jobName: string, params: JobParams) {
         const uniqueId = new ObjectId().toHexString();
-        const sock = await this.apiPush;
 
         try {
-            sock.send([jobName, JSON.stringify(params), uniqueId]);
-
-            this.zmqStats.apiPush.sent++;
-            this.zmqStats.apiPush.lastSentAt = Date.now();
+            await Promise.all([this.apiPush, this.apiPull]);
+            await this.sendSocketMessage("apiPush", [jobName, JSON.stringify(params), uniqueId]);
         } catch (e) {
             this.logger.log(
                 "job-manager",
@@ -310,9 +374,9 @@ export class JobManager {
                 "job-manager",
                 [
                     "ZMQ diagnostics:",
-                    `apiPush(sent=${this.zmqStats.apiPush.sent}, lastSent=${age(this.zmqStats.apiPush.lastSentAt)})`,
+                    `apiPush(queued=${this.zmqStats.apiPush.queued}, pending=${this.zmqStats.apiPush.pending}, failed=${this.zmqStats.apiPush.failed}, sentToZmq=${this.zmqStats.apiPush.sent}, lastSent=${age(this.zmqStats.apiPush.lastSentAt)})`,
                     `apiPull(received=${this.zmqStats.apiPull.received}, lastReceived=${age(this.zmqStats.apiPull.lastReceivedAt)})`,
-                    `workerPush(sent=${this.zmqStats.workerPush.sent}, lastSent=${age(this.zmqStats.workerPush.lastSentAt)})`,
+                    `workerPush(queued=${this.zmqStats.workerPush.queued}, pending=${this.zmqStats.workerPush.pending}, failed=${this.zmqStats.workerPush.failed}, sentToZmq=${this.zmqStats.workerPush.sent}, lastSent=${age(this.zmqStats.workerPush.lastSentAt)})`,
                     `workerPull(received=${this.zmqStats.workerPull.received}, lastReceived=${age(this.zmqStats.workerPull.lastReceivedAt)})`
                 ].join(" | ")
             );
